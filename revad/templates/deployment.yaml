@@ -1,3 +1,6 @@
+{{- if and .Values.persistentVolume.enabled (gt (int .Values.replicaCount) 1) }}
+{{- fail "replicaCount > 1 with persistentVolume.enabled is not supported: the storage and share state drivers are single-writer (SQLite and json files), and multiple replicas on one volume corrupt state. See the README." }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -6,6 +9,10 @@ metadata:
     {{- include "revad.labels" . | nindent 4 }}
 spec:
   replicas: {{ .Values.replicaCount }}
+  {{- with .Values.strategy }}
+  strategy:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
   selector:
     matchLabels:
       {{- include "revad.selectorLabels" . | nindent 6 }}
@@ -13,14 +20,54 @@ spec:
     metadata:
       annotations:
         checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
       labels:
         {{- include "revad.selectorLabels" . | nindent 8 }}
     spec:
+      initContainers:
+        # revad cannot read environment variables from its TOML config, so
+        # sensitive values are kept in a Secret and substituted into the
+        # config files here, at pod start.
+        - name: render-config
+          image: "{{ .Values.initImage.repository }}:{{ .Values.initImage.tag }}"
+          imagePullPolicy: {{ .Values.initImage.pullPolicy }}
+          command:
+            - sh
+            - -c
+            - |
+              set -e
+              for f in /config-tpl/*; do
+                sed -e "s|__JWT_SECRET__|${JWT_SECRET}|g" \
+                    -e "s|__TRANSFER_SECRET__|${TRANSFER_SECRET}|g" \
+                    -e "s|__MACHINE_API_KEY__|${MACHINE_API_KEY}|g" \
+                    "$f" > "/etc/revad/$(basename "$f")"
+              done
+          env:
+            - name: JWT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "revad.fullname" . }}-secrets
+                  key: JWT_SECRET
+            - name: TRANSFER_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "revad.fullname" . }}-secrets
+                  key: TRANSFER_SECRET
+            - name: MACHINE_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "revad.fullname" . }}-secrets
+                  key: MACHINE_API_KEY
+          volumeMounts:
+            - name: {{ include "revad.fullname" . }}-configfiles
+              mountPath: /config-tpl
+            - name: {{ include "revad.fullname" . }}-renderedcfg
+              mountPath: /etc/revad
       containers:
         - name: {{ .Chart.Name }}
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
-          
+
           ports:
             - name: http
               containerPort: {{ .Values.service.http.port }}
@@ -35,8 +82,16 @@ spec:
               - "/etc/revad/revad.toml"
               - "-p"
               - "/var/run/revad.pid"
+          {{- with .Values.readinessProbe }}
+          readinessProbe:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.livenessProbe }}
+          livenessProbe:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           volumeMounts:
-            - name: {{ include "revad.fullname" . }}-configfiles
+            - name: {{ include "revad.fullname" . }}-renderedcfg
               mountPath: /etc/revad/
             - name: {{ include "revad.fullname" . }}-datadir
               mountPath: {{ .Values.persistentVolume.mountPath }}
@@ -68,6 +123,8 @@ spec:
         - name: {{ include "revad.fullname" . }}-configfiles
           configMap:
             name: {{ include "revad.cfgmapName" . }}
+        - name: {{ include "revad.fullname" . }}-renderedcfg
+          emptyDir: {}
         - name: {{ include "revad.fullname" . }}-datadir
         {{- if .Values.persistentVolume.enabled }}
           persistentVolumeClaim:
